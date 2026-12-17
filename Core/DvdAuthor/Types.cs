@@ -211,6 +211,8 @@ internal sealed class PgcInfo
 {
     public readonly List<SourceFile> Sources = new();
     public int NumChapters, NumPrograms, NumCells, PauseLen;
+    public int DefaultAudioTrack;
+    public int DefaultSubtitleTrack = -1;
     public ColorInfo Colors = new();
     public readonly byte[,] SubpMap = new byte[32, 4]; // (128|id) present, 127 absent, 0 unset
 }

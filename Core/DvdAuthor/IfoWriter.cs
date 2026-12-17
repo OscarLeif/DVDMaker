@@ -61,7 +61,7 @@ internal static class IfoWriter
         for (int i = 0; i < va.NumAudioTracks; i++)
         {
             if (va.Ad[i].Aid != 0)
-                buf[off + 12 + i * 2] = (byte)(0x80 | (va.Ad[i].Aid - 1)); // PGC_AST_CTL
+                buf[off + 12 + i * 2] = (byte)((i == thispgc.DefaultAudioTrack ? 0x80 : 0) | (va.Ad[i].Aid - 1)); // PGC_AST_CTL
         }
         for (int i = 0; i < va.NumSubpictureTracks; i++)
         {
@@ -74,7 +74,11 @@ internal static class IfoWriter
                 }
             if (e)
                 buf[off + 28 + i * 4] |= 0x80; // stream-available flag
+            if (i == thispgc.DefaultSubtitleTrack && e)
+                buf[off + 28 + i * 4] |= 0x40; // PGC_SPST_CTL: default display-on
         }
+        if (thispgc.DefaultSubtitleTrack < 0)
+            buf[off + 28] = 0x3f; // PGC_SPST_CTL: subtitle display off
         buf[off + 163] = (byte)thispgc.PauseLen; // PGC still time
         for (int i = 0; i < 16; i++) // colour lookup table (0, Y, Cr, Cb)
             Be.Write4(buf, off + 164 + i * 4,

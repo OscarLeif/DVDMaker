@@ -18,13 +18,16 @@ public sealed class DvdOptions
     public TvStandard Standard = TvStandard.Pal;
     public AspectMode Aspect = AspectMode.Auto;
 
-    // -1 => let ffmpeg pick the default audio; otherwise the 0-based index among the input's
-    // audio streams to map (ffmpeg 0:a:N).
-    public int AudioStreamIndex = -1;
+    // Input stream indexes, in the desired DVD track order.
+    public int[] AudioStreamIndexes = Array.Empty<int>();
 
-    // >= 0 => extract this 0-based subtitle stream (ffmpeg 0:s:N) from the video and burn it in.
-    // Takes precedence over SubtitlePath.
-    public int EmbeddedSubIndex = -1;
+    // Text subtitle streams, in the desired DVD track order.
+    public int[] EmbeddedSubIndexes = Array.Empty<int>();
+    public double SceneIntervalMinutes = 5;
+    public double[]? SceneSeconds;
+    public string ExternalSubtitleLanguage = "en";
+    public int DefaultAudioTrack;
+    public int DefaultSubtitleTrack = -1;
 }
 
 /// <summary>
@@ -41,8 +44,6 @@ public sealed class DvdBuilder
     private const int AudioKbps = 448;
     private const int MaxVideoKbps = 9000;
 
-    // Chapter every 5 minutes — lets the player's skip buttons work; no UI knob.
-    private const double ChapterEverySec = 300;
 
     // PGC subpicture palette: entries 0..3 = our subtitle classes
     // (transparent background, white text, gray anti-alias, black outline),
@@ -91,40 +92,60 @@ public sealed class DvdBuilder
             };
             L($"Target: {(pal ? "PAL" : "NTSC")} DVD-Video, {(wide ? "16:9 widescreen" : "4:3 standard")}");
 
-            var (canvasW, canvasH, storeW, storeH) = Geometry(pal, wide);
-            var kbps = Math.Clamp(ComputeBitrate(info.DurationSec), 500, MaxVideoKbps);
-            L($"Video bitrate: {kbps} kbps MPEG-2  +  AC-3 {AudioKbps} kbps @ 48 kHz");
+            var audioIndexes = o.AudioStreamIndexes.Length > 0 ? o.AudioStreamIndexes :
+                info.Audio.Count == 0 ? Array.Empty<int>() : new[] { Math.Max(0, info.Audio.FindIndex(a => a.Default)) };
+            if (audioIndexes.Length > 8)
+                throw new InvalidOperationException("DVD-Video supports at most 8 audio tracks.");
+            foreach (var i in audioIndexes)
+                if (i < 0 || i >= info.Audio.Count) throw new InvalidOperationException($"Audio track index {i} is unavailable.");
+            if (o.EmbeddedSubIndexes.Length + (o.SubtitlePath != null ? 1 : 0) > 32)
+                throw new InvalidOperationException("DVD-Video supports at most 32 subtitle tracks.");
 
-            if (o.AudioStreamIndex >= 0 && o.AudioStreamIndex < info.Audio.Count)
-                L($"Audio: using track #{o.AudioStreamIndex + 1} — {info.Audio[o.AudioStreamIndex].Describe()}");
+            var (canvasW, canvasH, storeW, storeH) = Geometry(pal, wide);
+            var kbps = Math.Clamp(ComputeBitrate(info.DurationSec, audioIndexes.Length), 500, MaxVideoKbps);
+            L($"Video bitrate: {kbps} kbps MPEG-2  +  AC-3 {AudioKbps} kbps @ 48 kHz");
 
             // ---- stage 1: encode (ffmpeg) ---------------------------------------------------
             var movie = Path.Combine(work, "movie.mpg");
             S("Encoding video", 0);
             await EncodeAsync(o.VideoPath, movie, pal, wide, canvasW, canvasH, storeW, storeH, kbps,
-                o.AudioStreamIndex, info.DurationSec, work, ct);
+                audioIndexes, info.DurationSec, work, ct);
 
             // ---- stage 2: subtitles (in-process spumux) --------------------------------------
-            var subPath = await ResolveSubtitleAsync(o, work, ct);
-            var hasSubs = false;
-            if (subPath != null)
+            var actualSubTracks = 0;
+            var subTracks = new List<(string Path, string Language)>();
+            for (int si = 0; si < o.EmbeddedSubIndexes.Length; si++)
             {
+                var index = o.EmbeddedSubIndexes[si];
+                var path = await ResolveSubtitleAsync(o.VideoPath, index, Path.Combine(work, $"embedded_{si}.srt"), ct);
+                if (path != null)
+                {
+                    var track = info.Subtitles.FirstOrDefault(s => s.TypeIndex == index);
+                    subTracks.Add((path, NormalizeLanguage(track?.Language, o.ExternalSubtitleLanguage)));
+                }
+            }
+            if (o.SubtitlePath != null) subTracks.Add((o.SubtitlePath, NormalizeLanguage(o.ExternalSubtitleLanguage, "en")));
+            var subLanguages = new List<string>();
+            for (int si = 0; si < subTracks.Count; si++)
+            {
+                var (subPath, language) = subTracks[si];
                 S("Rendering subtitles", -1);
                 var spus = await BuildSpusAsync(subPath, storeW, storeH, work, ct);
                 if (spus.Count > 0)
                 {
                     S("Adding subtitles", 0);
-                    var muxed = Path.Combine(work, "movie_sub.mpg");
+                    var muxed = Path.Combine(work, $"movie_sub_{actualSubTracks}.mpg");
                     await Task.Run(() =>
                     {
                         using var fin = File.OpenRead(movie);
                         using var fout = File.Create(muxed);
-                        SpuMuxer.Mux(fin, fout, spus, 0, f => S("Adding subtitles", f), ct);
+                        SpuMuxer.Mux(fin, fout, spus, actualSubTracks, f => S("Adding subtitles", f), ct);
                     }, ct);
                     File.Delete(movie);
                     movie = muxed;
-                    hasSubs = true;
-                    L($"Subtitles muxed as a selectable stream ({spus.Count} lines).");
+                    subLanguages.Add(language);
+                    actualSubTracks++;
+                    L($"Subtitle track {actualSubTracks} muxed as selectable stream ({spus.Count} lines).");
                 }
                 else
                 {
@@ -139,10 +160,11 @@ public sealed class DvdBuilder
             Directory.CreateDirectory(videoTs);
             Directory.CreateDirectory(Path.Combine(dvdRoot, "AUDIO_TS"));
 
-            var chapters = new List<double> { 0.0 };
-            for (var t = ChapterEverySec; t < info.DurationSec - 30; t += ChapterEverySec)
-                chapters.Add(t);
-            if (chapters.Count > 1) L($"Chapter marks every {ChapterEverySec / 60:0} min ({chapters.Count} chapters).");
+            var chapters = (o.SceneSeconds ?? GenerateScenes(info.DurationSec, o.SceneIntervalMinutes))
+                .Where(t => t >= 0 && (info.DurationSec <= 0 || t < info.DurationSec - 1))
+                .Distinct().Order().ToList();
+            if (chapters.Count == 0 || chapters[0] != 0) chapters.Insert(0, 0);
+            L($"DVD scenes (chapters): {chapters.Count} points.");
 
             await Task.Run(() =>
             {
@@ -151,11 +173,17 @@ public sealed class DvdBuilder
                 {
                     Pal = pal,
                     Wide = wide,
-                    AudioLang = "en",
-                    SubLang = hasSubs ? "en" : null,
+                    AudioLanguages = audioIndexes.Select(i =>
+                    {
+                        var lang = i >= 0 && i < info.Audio.Count ? info.Audio[i].Language : "";
+                        return lang.Length >= 2 ? lang[..2] : "en";
+                    }).ToArray(),
+                    SubLanguages = subLanguages,
+                    DefaultAudioTrack = o.DefaultAudioTrack,
+                    DefaultSubtitleTrack = o.DefaultSubtitleTrack,
                     ChapterSeconds = chapters,
                     PgcPalette = PgcPalette,
-                }, f => S("Authoring DVD", f), ct);
+            }, f => S("Authoring DVD", f), ct);
             }, ct);
             File.Delete(movie);   // free ~4 GB before mastering
 
@@ -184,6 +212,23 @@ public sealed class DvdBuilder
         }
     }
 
+    public static double[] GenerateScenes(double durationSec, double intervalMinutes)
+    {
+        if (durationSec <= 0 || intervalMinutes <= 0) return new[] { 0d };
+        var result = new List<double> { 0d };
+        var interval = intervalMinutes * 60;
+        for (var t = interval; t < durationSec - 30; t += interval) result.Add(t);
+        return result.ToArray();
+    }
+
+    private static string NormalizeLanguage(string? language, string fallback)
+    {
+        var value = string.IsNullOrWhiteSpace(language) ? fallback : language.Trim();
+        if (value.Length < 2) return "en";
+        // DVD IFO language codes use the first two ISO-639 characters.
+        return value[..2].ToLowerInvariant();
+    }
+
     // ---- encode -----------------------------------------------------------------------------
 
     private static (int cw, int ch, int sw, int sh) Geometry(bool pal, bool wide)
@@ -192,31 +237,26 @@ public sealed class DvdBuilder
         return wide ? (1024, 576, 720, 576) : (768, 576, 720, 576);
     }
 
-    private static int ComputeBitrate(double durationSec)
+    private static int ComputeBitrate(double durationSec, int audioTracks)
     {
         if (durationSec <= 0) return 6000;
         var bits = Dvd5Bytes * 8.0 * SafetyMargin;
-        return (int)Math.Floor(bits / durationSec / 1000.0) - AudioKbps - 50;
+        return (int)Math.Floor(bits / durationSec / 1000.0) - AudioKbps * audioTracks - 50;
     }
 
     private async Task EncodeAsync(string input, string output, bool pal, bool wide,
-        int cw, int ch, int sw, int sh, int kbps, int audioIndex, double durationSec, string work, CancellationToken ct)
+        int cw, int ch, int sw, int sh, int kbps, IReadOnlyList<int> audioIndexes, double durationSec, string work, CancellationToken ct)
     {
         // De-anamorph, fit into a display-shaped square-pixel canvas, squash to the DVD raster.
         var vf = "scale=iw*sar:ih,setsar=1," +
-                 $"scale={cw}:{ch}:force_original_aspect_ratio=decrease," +
+                 $"scale={cw}:{ch}:force_original_aspect_ratio=decrease:flags=lanczos," +
                  $"pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:color=black," +
-                 $"scale={sw}:{sh},setsar=1";
+                 $"scale={sw}:{sh}:flags=lanczos,setsar=1";
 
         var args = new List<string> { "-y", "-i", input, "-threads", "0" };
 
-        // When a specific audio track is requested, map it explicitly (0:V:0 picks the real
-        // video, skipping any cover-art picture). Otherwise let ffmpeg auto-select its defaults.
-        if (audioIndex >= 0)
-        {
-            args.Add("-map"); args.Add("0:V:0");
-            args.Add("-map"); args.Add($"0:a:{audioIndex}");
-        }
+        args.Add("-map"); args.Add("0:V:0");
+        foreach (var audioIndex in audioIndexes) { args.Add("-map"); args.Add($"0:a:{audioIndex}"); }
 
         args.AddRange(new[]
         {
@@ -224,7 +264,7 @@ public sealed class DvdBuilder
             "-aspect", wide ? "16:9" : "4:3",
             "-vf", vf,
             "-b:v", $"{kbps}k", "-maxrate", "9000k", "-bufsize", "1835008",
-            "-b:a", $"{AudioKbps}k",
+            "-c:a", "ac3", "-b:a", $"{AudioKbps}k", "-ac", "2",
             "-progress", "pipe:1", "-nostats", output,
         });
 
@@ -274,18 +314,15 @@ public sealed class DvdBuilder
 
     // Turns the chosen subtitle source into a local file the renderer can read: an embedded
     // track is extracted to SRT; an external file is used as-is. Returns null for "no subtitles".
-    private async Task<string?> ResolveSubtitleAsync(DvdOptions o, string work, CancellationToken ct)
+    private async Task<string?> ResolveSubtitleAsync(string videoPath, int embeddedSubIndex, string extracted, CancellationToken ct)
     {
-        if (o.EmbeddedSubIndex >= 0)
-        {
             S("Extracting subtitles", -1);
-            var extracted = Path.Combine(work, "embedded.srt");
-            L($"Extracting embedded subtitle track #{o.EmbeddedSubIndex}…");
+            L($"Extracting embedded subtitle track #{embeddedSubIndex + 1}…");
             var r = await Proc.RunAsync(_ff.FFmpeg!, new[]
             {
                 "-y", "-loglevel", "error",
-                "-i", o.VideoPath,
-                "-map", $"0:s:{o.EmbeddedSubIndex}",
+                "-i", videoPath,
+                "-map", $"0:s:{embeddedSubIndex}",
                 "-c:s", "srt",
                 extracted,
             }, ct: ct);
@@ -296,9 +333,6 @@ public sealed class DvdBuilder
             L("WARNING: couldn't extract that subtitle track (image-based tracks like PGS/VobSub " +
               "can't be converted to text) — building without subtitles.");
             return null;
-        }
-
-        return o.SubtitlePath;   // external file, or null for none
     }
 
     private async Task<List<SpuItem>> BuildSpusAsync(string subPath, int rasterW, int rasterH,

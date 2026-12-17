@@ -9,7 +9,9 @@ Windows **and** Linux.
 - **Maximum old-hardware compatibility** — DVD-spec MPEG-2, AC-3 448 kbps @ 48 kHz, correct
   anamorphic 4:3/16:9 geometry, real `VIDEO_TS` structure with NAV packets, UDF 1.02 bridge ISO.
 - **Selectable subtitles, DVD Flick style** — rendered like DVD Flick (Verdana 26 bold, white
-  with black outline, bottom-centered) and muxed as a real, toggle-on/off DVD subpicture stream.
+  with black outline, bottom-centered) and muxed as real, independently selectable DVD
+  subpicture streams. Multiple text subtitle tracks can be included.
+- **Multiple audio tracks** — include several source audio tracks as selectable DVD AC-3 tracks.
 - **Simple** — pick a video, pick where to save, press one button. Chapter marks every 5 minutes.
   A sound plays when the ISO is done.
 
@@ -26,6 +28,11 @@ Grab the latest from **[Releases](../../releases)**:
 - Windows: the app offers a one-click *Install FFmpeg* (winget), or get it from
   [gyan.dev](https://www.gyan.dev/ffmpeg/builds/).
 - Linux: `sudo apt install ffmpeg` / `sudo dnf install ffmpeg` / `sudo pacman -S ffmpeg`.
+
+In the Audio and Subtitles lists, use Ctrl-click (or Shift-click) to select multiple tracks.
+DVD-Video supports up to 8 audio tracks and 32 subtitle tracks; DVDMaker converts selected text
+subtitles to DVD subpicture streams. Image-based embedded subtitles (PGS/VobSub) still require
+OCR, which DVDMaker does not provide.
 
 ## How it works
 

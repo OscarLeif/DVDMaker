@@ -23,8 +23,14 @@ public sealed class AuthorOptions
     /// </summary>
     public string AudioLang { get; init; } = "en";
 
+    public IReadOnlyList<string> AudioLanguages { get; init; } = Array.Empty<string>();
+
     /// <summary>null =&gt; no subpicture stream declared.</summary>
     public string? SubLang { get; init; }
+
+    public IReadOnlyList<string> SubLanguages { get; init; } = Array.Empty<string>();
+    public int DefaultAudioTrack { get; init; }
+    public int DefaultSubtitleTrack { get; init; } = -1;
 
     public IReadOnlyList<double> ChapterSeconds { get; init; } = new[] { 0.0 };
 
@@ -59,23 +65,36 @@ public static class DvdAuthorRunner
         vg.Vd.Aspect = options.Wide ? VideoAspect.A16x9 : VideoAspect.A4x3;
 
         // <audio lang="xx"/>: declares track 0 with a language code (dvdauthor.c:490-498)
-        if (options.AudioLang is { Length: 2 })
+        var audioLanguages = options.AudioLanguages.Count > 0 ? options.AudioLanguages : new[] { options.AudioLang };
+        if (audioLanguages.Count > 8) throw new ArgumentException("At most 8 DVD audio tracks are supported.", nameof(options));
+        for (var i = 0; i < audioLanguages.Count; i++)
         {
-            vg.NumAudioTracks = 1;
-            vg.Ad[0].LangPresent = LangPresent.Lang;
-            vg.Ad[0].Lang0 = (byte)char.ToLowerInvariant(options.AudioLang[0]);
-            vg.Ad[0].Lang1 = (byte)char.ToLowerInvariant(options.AudioLang[1]);
+            var lang = audioLanguages[i];
+            if (lang is not { Length: 2 }) continue;
+            vg.NumAudioTracks = i + 1;
+            vg.Ad[i].LangPresent = LangPresent.Lang;
+            vg.Ad[i].Lang0 = (byte)char.ToLowerInvariant(lang[0]);
+            vg.Ad[i].Lang1 = (byte)char.ToLowerInvariant(lang[1]);
         }
         // <subpicture lang="xx"/> (dvdauthor.c:536-544)
-        if (options.SubLang is { Length: 2 })
+        var subLanguages = options.SubLanguages.Count > 0 ? options.SubLanguages :
+            options.SubLang is { Length: 2 } ? new[] { options.SubLang } : Array.Empty<string>();
+        if (subLanguages.Count > 32) throw new ArgumentException("At most 32 DVD subtitle tracks are supported.", nameof(options));
+        for (var i = 0; i < subLanguages.Count; i++)
         {
-            vg.NumSubpictureTracks = 1;
-            vg.Sp[0].LangPresent = LangPresent.Lang;
-            vg.Sp[0].Lang0 = (byte)char.ToLowerInvariant(options.SubLang[0]);
-            vg.Sp[0].Lang1 = (byte)char.ToLowerInvariant(options.SubLang[1]);
+            var lang = subLanguages[i];
+            if (lang is not { Length: 2 }) continue;
+            vg.NumSubpictureTracks = i + 1;
+            vg.Sp[i].LangPresent = LangPresent.Lang;
+            vg.Sp[i].Lang0 = (byte)char.ToLowerInvariant(lang[0]);
+            vg.Sp[i].Lang1 = (byte)char.ToLowerInvariant(lang[1]);
         }
 
         var pgc = new PgcInfo();
+        if (options.DefaultAudioTrack >= 0 && options.DefaultAudioTrack < audioLanguages.Count)
+            pgc.DefaultAudioTrack = options.DefaultAudioTrack;
+        if (options.DefaultSubtitleTrack >= 0 && options.DefaultSubtitleTrack < subLanguages.Count)
+            pgc.DefaultSubtitleTrack = options.DefaultSubtitleTrack;
         if (options.PgcPalette != null)
         {
             // Sanctioned deviation from the reference: the PGC palette is supplied by
