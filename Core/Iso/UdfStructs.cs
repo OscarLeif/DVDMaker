@@ -299,7 +299,7 @@ internal static class Udf
         Charspec(s, 48);                         // LogicalVolumeIdentifierCharacterSet
         Dstring(s, 112, volumeId, 128);          // LogicalVolumeIdentifier
         Charspec(s, 240);                        // FileSetCharacterSet
-        Dstring(s, 304, volumeId, 32);           // FileSetIdentifier
+        Dstring(s, 304, volumeId.Length > 30 ? volumeId[..30] : volumeId, 32);           // FileSetIdentifier
         // 336 CopyrightFileIdentifier / 368 AbstractFileIdentifier: empty dstrings
         LongAd(s, 400, 2048, 2, 0);              // RootDirectoryICB: root FE at lbn 2
         Regid(s, 416, 0, "*OSTA UDF Compliant", DomainSuffix102);

@@ -43,9 +43,12 @@ public static class IsoWriter
     /// <param name="volumeSetId">UDF volume set identifier; null = derived from the mastering time
     /// like mkisofs derives its (time + serial) hex string. Pinnable for tests.</param>
     /// <param name="progress">Fraction of image bytes written, 0..1.</param>
+    /// <param name="udfVolumeId">Optional computer-facing label, 1..126 printable ASCII characters.
+    /// Its primary-volume and file-set identifiers use the first 30 characters; logical-volume
+    /// identifiers retain the full label. Null preserves the legacy shared-label output.</param>
     public static void Write(string dvdRoot, string outIso, string volumeId,
         DateTime? masteringTime = null, string? volumeSetId = null,
-        Action<double>? progress = null, CancellationToken ct = default)
+        Action<double>? progress = null, CancellationToken ct = default, string? udfVolumeId = null)
     {
         ArgumentNullException.ThrowIfNull(dvdRoot);
         ArgumentNullException.ThrowIfNull(outIso);
@@ -126,6 +129,10 @@ public static class IsoWriter
         string volSet = volumeSetId ?? DefaultVolumeSetId(mastering);
         CheckPrintableAscii(volumeId, nameof(volumeId));
         Check(volumeId.Length is >= 1 and <= 30, "volumeId must be 1..30 characters");
+        var udfLabel = udfVolumeId ?? volumeId;
+        CheckPrintableAscii(udfLabel, nameof(udfVolumeId));
+        Check(udfLabel.Length is >= 1 and <= 126, "udfVolumeId must be 1..126 characters");
+        var udfShortLabel = udfLabel.Length > 30 ? udfLabel[..30] : udfLabel;
         CheckPrintableAscii(volSet, nameof(volumeSetId));
         Check(volSet.Length is >= 1 and <= 126, "volumeSetId must be 1..126 characters");
 
@@ -212,10 +219,10 @@ public static class IsoWriter
                                                                           //         signature sector — zeros here)
             foreach (uint vdsBase in new uint[] { 32, 48 })               // main VDS / byte-identical reserve VDS
             {
-                w.Sector(Udf.BuildPrimaryVolumeDescriptor(vdsBase, volumeId, volSet, mastering));
-                w.Sector(Udf.BuildImplementationUseVolumeDescriptor(vdsBase + 1, volumeId));
+                w.Sector(Udf.BuildPrimaryVolumeDescriptor(vdsBase, udfShortLabel, volSet, mastering));
+                w.Sector(Udf.BuildImplementationUseVolumeDescriptor(vdsBase + 1, udfLabel));
                 w.Sector(Udf.BuildPartitionDescriptor(vdsBase + 2, partitionLength));
-                w.Sector(Udf.BuildLogicalVolumeDescriptor(vdsBase + 3, volumeId));
+                w.Sector(Udf.BuildLogicalVolumeDescriptor(vdsBase + 3, udfLabel));
                 w.Sector(Udf.BuildUnallocatedSpaceDescriptor(vdsBase + 4));
                 w.Sector(Udf.BuildTerminatingDescriptor(vdsBase + 5));
                 w.ZeroSectors(10);                                        // rest of the 16-sector extent
@@ -226,7 +233,7 @@ public static class IsoWriter
             w.ZeroSectors(190);                                           // 66..255
             w.Sector(Udf.BuildAnchorVolumeDescriptorPointer(256));        // 256
 
-            w.Sector(Udf.BuildFileSetDescriptor(volumeId, mastering));    // 257  (lbn 0)
+            w.Sector(Udf.BuildFileSetDescriptor(udfLabel, mastering));    // 257  (lbn 0)
             w.Sector(Udf.BuildTerminatingDescriptor(1));                  // 258  (lbn 1)
             w.Sector(rootFe);                                             // 259  (lbn 2)
             w.Sector(rootFids);                                           // 260  (lbn 3)

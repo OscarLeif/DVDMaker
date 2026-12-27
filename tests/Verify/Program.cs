@@ -30,12 +30,15 @@ internal static class Program
         var cmds = new Dictionary<string, Func<int>>(StringComparer.OrdinalIgnoreCase)
         {
             ["ifo"] = Ifo,
+            ["audio-controls"] = AudioControls,
+            ["track-metadata"] = TrackMetadataCheck,
             ["iso"] = Iso,
             ["decode"] = () => Decode(args.Length > 1 ? args[1] : Path.Combine(Fixtures, "my_nosub_root")),
             ["e2e"] = E2E,
             ["variant"] = () => Variant(args.Length > 1 ? args[1] : "ntsc", args.Length > 2 ? args[2] : "169"),
             ["split"] = Split,
             ["volid"] = VolId,
+            ["disc-labels"] = DiscLabels,
             ["subnorm"] = SubNorm,
             ["probe"] = () => Probe(args.Length > 1 ? args[1] : ""),
             ["all"] = () => { var a = Ifo(); var b = Iso(); var c = E2E(); return a | b | c; },
@@ -48,6 +51,73 @@ internal static class Program
         }
         try { return cmd(); }
         catch (Exception ex) { Console.Error.WriteLine("FAILED: " + ex); return 1; }
+    }
+
+    private static int TrackMetadataCheck()
+    {
+        foreach (var (input, expected) in new[] { ("ENG", "en"), ("spa", "es"), ("ger", "de"), ("fra", "fr"), ("jpn", "ja"), (" es ", "es"), ("und", ""), ("", "") })
+            if (TrackMetadata.NormalizeLanguage(input) != expected)
+                throw new InvalidOperationException($"Language conversion failed: {input}");
+        var vg = new VobGroup { NumAudioTracks = 2, NumSubpictureTracks = 1 };
+        vg.Vd.Format = VideoFormat.Pal;
+        vg.Vd.Rate = FrameRateCode.Pal;
+        vg.Ad[1].LangPresent = LangPresent.Lang;
+        vg.Ad[1].Lang0 = (byte)'e'; vg.Ad[1].Lang1 = (byte)'n';
+        vg.Ad[1].Content = 3;
+        vg.Sp[0].LangPresent = LangPresent.Lang;
+        vg.Sp[0].Lang0 = (byte)'e'; vg.Sp[0].Lang1 = (byte)'s';
+        vg.Sp[0].Content = 13;
+        var folder = Path.Combine(Path.GetTempPath(), "dvd-metadata-" + Guid.NewGuid());
+        Directory.CreateDirectory(folder);
+        var basename = Path.Combine(folder, "VTS_01_0");
+        try
+        {
+            IfoWriter.WriteIfos(basename, vg, Array.Empty<PgcInfo>());
+            var bytes = File.ReadAllBytes(basename + "_0.IFO");
+            if (bytes[0x203] != 2 || (bytes[0x204] & 4) != 0 ||
+                Encoding.ASCII.GetString(bytes, 0x20e, 2) != "en" || bytes[0x211] != 3 ||
+                bytes[0x255] != 1 || Encoding.ASCII.GetString(bytes, 0x258, 2) != "es" || bytes[0x25b] != 13)
+                throw new InvalidOperationException("Incorrect IFO track metadata");
+            if (!bytes.SequenceEqual(File.ReadAllBytes(basename + "_0.BUP")))
+                throw new InvalidOperationException("IFO backup differs");
+        }
+        finally
+        {
+            File.Delete(basename + "_0.IFO"); File.Delete(basename + "_0.BUP");
+            Directory.Delete(folder);
+        }
+        Console.WriteLine("Track metadata: PASS (language conversion, unknown slot, commentary flags and backup)");
+        return 0;
+    }
+
+    // Inspect the authored navigation table, not just the streams in the VOB.
+    private static int AudioControls()
+    {
+        foreach (int count in new[] { 1, 2, 8 })
+        foreach (int defaultTrack in new[] { 0, count - 1 })
+        {
+            var vg = new VobGroup { NumAudioTracks = count };
+            vg.Vd.Rate = FrameRateCode.Pal;
+            var pgc = new PgcInfo { DefaultAudioTrack = defaultTrack };
+            for (int i = 0; i < count; i++)
+                vg.Ad[i].Aid = count - i; // also verify non-identity stream mappings
+
+            var bytes = IfoWriter.CreatePgc(vg, new[] { pgc });
+            int offset = (int)Be.Read4(bytes, 12);
+            for (int i = 0; i < 8; i++)
+            {
+                uint expected = i < count ? (uint)(0x8000 | ((count - i - 1) << 8)) : 0;
+                if (Be.Read2(bytes, offset + 12 + i * 2) != expected)
+                    throw new InvalidOperationException($"Incorrect audio control: count={count}, default={defaultTrack}, track={i}");
+            }
+
+            vg.Ad[count - 1].Aid = 0;
+            bytes = IfoWriter.CreatePgc(vg, new[] { pgc });
+            if (Be.Read2(bytes, offset + 12 + (count - 1) * 2) != 0)
+                throw new InvalidOperationException("Unmapped audio track marked available");
+        }
+        Console.WriteLine("Audio navigation controls: PASS (1, 2 and 8 tracks, defaults, mappings and absent streams)");
+        return 0;
     }
 
     // ---- stream probe (audio/subtitle enumeration used by the UI pickers) ---------------------
@@ -216,6 +286,65 @@ internal static class Program
     }
 
     // ---- volume-id boundary: writer accepts 30 chars, rejects 31 ------------------------------
+    private static int DiscLabels()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "dvd-labels-" + Guid.NewGuid());
+        var root = Path.Combine(folder, "dvd");
+        var video = Path.Combine(root, "VIDEO_TS");
+        Directory.CreateDirectory(video);
+        Directory.CreateDirectory(Path.Combine(root, "AUDIO_TS"));
+        // Minimal empty VMG sufficient to exercise the filesystem writer.
+        var vmg = new byte[4096];
+        Encoding.ASCII.GetBytes("DVDVIDEO-VMG").CopyTo(vmg, 0);
+        Be.Write4(vmg, 12, 3);
+        Be.Write4(vmg, 0xc4, 1);
+        File.WriteAllBytes(Path.Combine(video, "VIDEO_TS.IFO"), vmg);
+        File.WriteAllBytes(Path.Combine(video, "VIDEO_TS.BUP"), vmg);
+        var output = Path.Combine(folder, "My Movie (2020).iso");
+        try
+        {
+            foreach (var title in new[] { "My Movie (2020)", new string('A', 30), new string('B', 31), new string('C', 126), new string('D', 180), "", "\u00e9" })
+            {
+                var display = DiscLabel.Display(title);
+                var legacy = DiscLabel.Compatibility(title);
+                IsoWriter.Write(root, output, legacy, udfVolumeId: display);
+                var bytes = File.ReadAllBytes(output);
+                void CheckLabel(int sector, int offset, int length, string expected)
+                {
+                    int start = sector * 2048 + offset;
+                    if (bytes[start] != 8 || bytes[start + length - 1] != expected.Length + 1 ||
+                        Encoding.ASCII.GetString(bytes, start + 1, expected.Length) != expected)
+                        throw new InvalidOperationException($"Incorrect UDF label at sector {sector}, offset {offset}");
+                }
+                var shortLabel = display.Length > 30 ? display[..30] : display;
+                foreach (var sector in new[] { 32, 48 })
+                {
+                    CheckLabel(sector, 24, 32, shortLabel);
+                    CheckLabel(sector + 1, 116, 128, display);
+                    CheckLabel(sector + 3, 84, 128, display);
+                }
+                CheckLabel(257, 112, 128, display);
+                CheckLabel(257, 304, 32, shortLabel);
+                if (Encoding.ASCII.GetString(bytes, 16 * 2048 + 40, 32).TrimEnd() != legacy)
+                    throw new InvalidOperationException("Incorrect ISO compatibility label");
+            }
+            if (DiscLabel.Display("My Movie (2020)") != "My Movie (2020)" || DiscLabel.Display(new string('A', 180)).Length != 126)
+                throw new InvalidOperationException("Disc title normalization failed");
+        }
+        finally
+        {
+            File.Delete(output);
+            File.Delete(Path.Combine(video, "VIDEO_TS.IFO"));
+            File.Delete(Path.Combine(video, "VIDEO_TS.BUP"));
+            Directory.Delete(video);
+            Directory.Delete(Path.Combine(root, "AUDIO_TS"));
+            Directory.Delete(root);
+            Directory.Delete(folder);
+        }
+        Console.WriteLine("Disc labels: PASS (spaces, parentheses, long names, main/reserve UDF and ISO fallback)");
+        return 0;
+    }
+
     private static int VolId()
     {
         Console.WriteLine("== volume-id length boundary ==");

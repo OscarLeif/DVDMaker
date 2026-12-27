@@ -25,7 +25,10 @@ public sealed class DvdOptions
     public int[] EmbeddedSubIndexes = Array.Empty<int>();
     public double SceneIntervalMinutes = 5;
     public double[]? SceneSeconds;
-    public string ExternalSubtitleLanguage = "en";
+    public string ExternalSubtitleLanguage = "";
+    public Dictionary<int, TrackMetadata> AudioMetadata = new();
+    public Dictionary<int, TrackMetadata> SubtitleMetadata = new();
+    public TrackMetadata ExternalSubtitleMetadata = new();
     public int DefaultAudioTrack;
     public int DefaultSubtitleTrack = -1;
 }
@@ -113,7 +116,7 @@ public sealed class DvdBuilder
 
             // ---- stage 2: subtitles (in-process spumux) --------------------------------------
             var actualSubTracks = 0;
-            var subTracks = new List<(string Path, string Language)>();
+            var subTracks = new List<(string Path, TrackMetadata Metadata)>();
             for (int si = 0; si < o.EmbeddedSubIndexes.Length; si++)
             {
                 var index = o.EmbeddedSubIndexes[si];
@@ -121,14 +124,16 @@ public sealed class DvdBuilder
                 if (path != null)
                 {
                     var track = info.Subtitles.FirstOrDefault(s => s.TypeIndex == index);
-                    subTracks.Add((path, NormalizeLanguage(track?.Language, o.ExternalSubtitleLanguage)));
+                    subTracks.Add((path, o.SubtitleMetadata.GetValueOrDefault(index) ?? new TrackMetadata { Language = track?.Language ?? "" }));
                 }
             }
-            if (o.SubtitlePath != null) subTracks.Add((o.SubtitlePath, NormalizeLanguage(o.ExternalSubtitleLanguage, "en")));
+            if (o.SubtitlePath != null) subTracks.Add((o.SubtitlePath, new TrackMetadata { Language = string.IsNullOrWhiteSpace(o.ExternalSubtitleMetadata.Language) ? o.ExternalSubtitleLanguage : o.ExternalSubtitleMetadata.Language, Content = o.ExternalSubtitleMetadata.Content }));
             var subLanguages = new List<string>();
+            var subContents = new List<int>();
+            var defaultSubtitleTrack = -1;
             for (int si = 0; si < subTracks.Count; si++)
             {
-                var (subPath, language) = subTracks[si];
+                var (subPath, metadata) = subTracks[si];
                 S("Rendering subtitles", -1);
                 var spus = await BuildSpusAsync(subPath, storeW, storeH, work, ct);
                 if (spus.Count > 0)
@@ -143,7 +148,9 @@ public sealed class DvdBuilder
                     }, ct);
                     File.Delete(movie);
                     movie = muxed;
-                    subLanguages.Add(language);
+                    subLanguages.Add(TrackMetadata.NormalizeLanguage(metadata.Language));
+                    subContents.Add(metadata.Content);
+                    if (si == o.DefaultSubtitleTrack) defaultSubtitleTrack = actualSubTracks;
                     actualSubTracks++;
                     L($"Subtitle track {actualSubTracks} muxed as selectable stream ({spus.Count} lines).");
                 }
@@ -173,14 +180,13 @@ public sealed class DvdBuilder
                 {
                     Pal = pal,
                     Wide = wide,
-                    AudioLanguages = audioIndexes.Select(i =>
-                    {
-                        var lang = i >= 0 && i < info.Audio.Count ? info.Audio[i].Language : "";
-                        return lang.Length >= 2 ? lang[..2] : "en";
-                    }).ToArray(),
+                    AudioLanguages = audioIndexes.Select(i => TrackMetadata.NormalizeLanguage(
+                        o.AudioMetadata.GetValueOrDefault(i)?.Language ?? info.Audio[i].Language)).ToArray(),
+                    AudioContents = audioIndexes.Select(i => o.AudioMetadata.GetValueOrDefault(i)?.Content ?? 1).ToArray(),
                     SubLanguages = subLanguages,
+                    SubContents = subContents,
                     DefaultAudioTrack = o.DefaultAudioTrack,
-                    DefaultSubtitleTrack = o.DefaultSubtitleTrack,
+                    DefaultSubtitleTrack = defaultSubtitleTrack,
                     ChapterSeconds = chapters,
                     PgcPalette = PgcPalette,
             }, f => S("Authoring DVD", f), ct);
@@ -192,9 +198,13 @@ public sealed class DvdBuilder
             var fullOut = Path.GetFullPath(o.OutputIso);
             Directory.CreateDirectory(Path.GetDirectoryName(fullOut)!);
             var tmpIso = Path.Combine(work, "out.iso");
+            var movieTitle = Path.GetFileNameWithoutExtension(o.OutputIso);
+            var discLabel = DiscLabel.Display(movieTitle);
+            L($"Disc label: {discLabel}");
+            if (discLabel != movieTitle) L("Disc label adjusted to fit the supported characters and length; ISO filename is unchanged.");
             await Task.Run(() =>
-                IsoWriter.Write(dvdRoot, tmpIso, SanitizeLabel(Path.GetFileNameWithoutExtension(o.OutputIso)),
-                    progress: f => S("Mastering ISO", f), ct: ct), ct);
+                IsoWriter.Write(dvdRoot, tmpIso, DiscLabel.Compatibility(movieTitle),
+                    progress: f => S("Mastering ISO", f), ct: ct, udfVolumeId: discLabel), ct);
 
             var size = new FileInfo(tmpIso).Length;
             L($"ISO size: {size / 1024 / 1024} MB");
@@ -219,14 +229,6 @@ public sealed class DvdBuilder
         var interval = intervalMinutes * 60;
         for (var t = interval; t < durationSec - 30; t += interval) result.Add(t);
         return result.ToArray();
-    }
-
-    private static string NormalizeLanguage(string? language, string fallback)
-    {
-        var value = string.IsNullOrWhiteSpace(language) ? fallback : language.Trim();
-        if (value.Length < 2) return "en";
-        // DVD IFO language codes use the first two ISO-639 characters.
-        return value[..2].ToLowerInvariant();
     }
 
     // ---- encode -----------------------------------------------------------------------------
@@ -394,18 +396,6 @@ public sealed class DvdBuilder
         p[2] = YCrCb(127, 127, 127);         // anti-alias
         p[3] = YCrCb(0, 0, 0);               // outline
         return p;
-    }
-
-    private static string SanitizeLabel(string label)
-    {
-        if (string.IsNullOrWhiteSpace(label)) label = "DVD_VIDEO";
-        var chars = label.ToUpperInvariant()
-            .Select(c => char.IsLetterOrDigit(c) && c < 128 ? c : '_').ToArray();
-        var s = new string(chars).Trim('_');
-        if (s.Length == 0) s = "DVD_VIDEO";
-        // Cap at 30: the UDF volume identifier is a 32-byte dstring (compression-id byte +
-        // chars + trailing length byte), so 30 chars is the real limit the ISO writer enforces.
-        return s.Length > 30 ? s[..30] : s;
     }
 
     private static string Tail(string text, int lines)

@@ -29,6 +29,8 @@ public sealed class AuthorOptions
     public string? SubLang { get; init; }
 
     public IReadOnlyList<string> SubLanguages { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<int> AudioContents { get; init; } = Array.Empty<int>();
+    public IReadOnlyList<int> SubContents { get; init; } = Array.Empty<int>();
     public int DefaultAudioTrack { get; init; }
     public int DefaultSubtitleTrack { get; init; } = -1;
 
@@ -69,9 +71,13 @@ public static class DvdAuthorRunner
         if (audioLanguages.Count > 8) throw new ArgumentException("At most 8 DVD audio tracks are supported.", nameof(options));
         for (var i = 0; i < audioLanguages.Count; i++)
         {
-            var lang = audioLanguages[i];
-            if (lang is not { Length: 2 }) continue;
+            var lang = TrackMetadata.NormalizeLanguage(audioLanguages[i]);
+            if (options.AudioLanguages.Count == 0 && lang.Length == 0) continue;
             vg.NumAudioTracks = i + 1;
+            vg.Ad[i].Format = AudioFormat.Ac3;
+            vg.Ad[i].Aid = i + 1;
+            vg.Ad[i].Content = i < options.AudioContents.Count ? options.AudioContents[i] : 0;
+            if (lang.Length != 2) continue;
             vg.Ad[i].LangPresent = LangPresent.Lang;
             vg.Ad[i].Lang0 = (byte)char.ToLowerInvariant(lang[0]);
             vg.Ad[i].Lang1 = (byte)char.ToLowerInvariant(lang[1]);
@@ -82,9 +88,12 @@ public static class DvdAuthorRunner
         if (subLanguages.Count > 32) throw new ArgumentException("At most 32 DVD subtitle tracks are supported.", nameof(options));
         for (var i = 0; i < subLanguages.Count; i++)
         {
-            var lang = subLanguages[i];
-            if (lang is not { Length: 2 }) continue;
+            var lang = TrackMetadata.NormalizeLanguage(subLanguages[i]);
             vg.NumSubpictureTracks = i + 1;
+            vg.Sp[i].Content = i < options.SubContents.Count ? options.SubContents[i] : 0;
+            for (int mode = 0; mode < 4; mode++)
+                vg.Sp[i].IdMap[mode] = (byte)((Attributes.GetSubpMask(vg.Vd) & (1 << mode)) != 0 ? 128 + i : 0);
+            if (lang.Length != 2) continue;
             vg.Sp[i].LangPresent = LangPresent.Lang;
             vg.Sp[i].Lang0 = (byte)char.ToLowerInvariant(lang[0]);
             vg.Sp[i].Lang1 = (byte)char.ToLowerInvariant(lang[1]);

@@ -61,7 +61,8 @@ internal static class IfoWriter
         for (int i = 0; i < va.NumAudioTracks; i++)
         {
             if (va.Ad[i].Aid != 0)
-                buf[off + 12 + i * 2] = (byte)((i == thispgc.DefaultAudioTrack ? 0x80 : 0) | (va.Ad[i].Aid - 1)); // PGC_AST_CTL
+                // Bit 15 means available, not default: every mapped track must set it.
+                buf[off + 12 + i * 2] = (byte)(0x80 | (va.Ad[i].Aid - 1)); // PGC_AST_CTL
         }
         for (int i = 0; i < va.NumSubpictureTracks; i++)
         {

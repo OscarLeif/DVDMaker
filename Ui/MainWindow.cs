@@ -7,6 +7,7 @@ using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using DVDMaker.Core.Platform;
+using DVDMaker.Core.DvdAuthor;
 
 namespace DVDMaker.Ui;
 
@@ -318,17 +319,51 @@ public sealed class MainWindow : Window
     private readonly TextBlock _defaultAudioValue = new() { VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _defaultSubValue = new() { VerticalAlignment = VerticalAlignment.Center };
 
-    private async Task ShowTrackPicker<T>(string title, IEnumerable<T> source, List<T> current, Action<List<T>> update) where T : class
+    private async Task ShowTrackPicker<T>(string title, IEnumerable<T> source, List<T> current, Action<List<T>> update) where T : TrackChoice
     {
         var choices = source.ToList();
         var checks = choices.Select(item => new CheckBox { Content = item!.ToString(), IsChecked = current.Contains(item), Margin = new Thickness(4) }).ToList();
         var panel = new StackPanel { Spacing = 3, Margin = new Thickness(10) };
-        foreach (var check in checks) panel.Children.Add(check);
+        panel.Children.Add(new TextBlock { Text = "Language: en / eng, es / spa, etc. Blank = unknown.\nType labels are displayed according to your DVD player.", TextWrapping = TextWrapping.Wrap });
+        var languages = new List<TextBox>();
+        var types = new List<ComboBox>();
+        var audio = typeof(T) == typeof(AudioChoice);
+        var typeLabels = audio
+            ? new[] { "Unspecified", "Main audio", "Audio description", "Commentary", "Commentary 2" }
+            : new[] { "Unspecified", "Normal", "Large", "Children", "", "Closed captions", "Large captions", "Children captions", "", "Forced", "", "", "", "Commentary", "Large commentary", "Children commentary" };
+        var typeCodes = Enumerable.Range(0, typeLabels.Length).Where(i => typeLabels[i].Length > 0).ToArray();
+        for (int i = 0; i < choices.Count; i++)
+        {
+            panel.Children.Add(checks[i]);
+            var language = new TextBox { Text = choices[i].Metadata.Language, Watermark = "Language code", Width = 130 };
+            var type = new ComboBox { ItemsSource = typeCodes.Select(c => typeLabels[c]).ToArray(), SelectedIndex = Math.Max(0, Array.IndexOf(typeCodes, choices[i].Metadata.Content)), Width = 210 };
+            languages.Add(language); types.Add(type);
+            panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { language, type } });
+        }
+        var error = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Brushes.OrangeRed };
+        panel.Children.Add(error);
         var ok = new Button { Content = "Done", HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(4) };
         var body = new DockPanel { LastChildFill = true };
         DockPanel.SetDock(ok, Dock.Bottom); body.Children.Add(ok); body.Children.Add(new ScrollViewer { Content = panel, MaxHeight = 360, MinWidth = 360 });
-        var dialog = new Window { Title = title, Width = 440, Height = Math.Min(480, 120 + choices.Count * 42), WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = body };
-        ok.Click += (_, _) => dialog.Close();
+        var dialog = new Window { Title = title, Width = 440, Height = Math.Min(560, 200 + choices.Count * 85), WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = body };
+        ok.Click += (_, _) =>
+        {
+            for (int i = 0; i < choices.Count; i++)
+            {
+                var raw = languages[i].Text?.Trim() ?? "";
+                if (checks[i].IsChecked == true && raw.Length > 0 && TrackMetadata.NormalizeLanguage(raw).Length == 0)
+                {
+                    error.Text = "Use a two-letter language code, or a recognized three-letter code.";
+                    return;
+                }
+            }
+            for (int i = 0; i < choices.Count; i++)
+            {
+                choices[i].Metadata.Language = TrackMetadata.NormalizeLanguage(languages[i].Text);
+                choices[i].Metadata.Content = typeCodes[types[i].SelectedIndex];
+            }
+            dialog.Close();
+        };
         await dialog.ShowDialog(this);
         update(choices.Where((_, i) => checks[i].IsChecked == true).ToList());
     }
@@ -548,7 +583,8 @@ public sealed class MainWindow : Window
         if (v.Length == 0 || !string.IsNullOrWhiteSpace(_txtOut.Text)) return;
         try
         {
-            var dir = Path.GetDirectoryName(Path.GetFullPath(v)) ?? "";
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "DVDMaker");
             _txtOut.Text = Path.Combine(dir, Path.GetFileNameWithoutExtension(v) + ".iso");
         }
         catch { /* invalid path chars */ }
@@ -611,7 +647,9 @@ public sealed class MainWindow : Window
             VideoPath = video,
             SubtitlePath = customSubSelected && sub.Length > 0 ? sub : null,
             EmbeddedSubIndexes = subChoices.Where(c => c.Mode == SubChoice.Kind.Embedded).Select(c => c.TypeIndex).ToArray(),
-            ExternalSubtitleLanguage = "en",
+            AudioMetadata = _audioSelected.Where(c => c.MapIndex >= 0).ToDictionary(c => c.MapIndex, c => c.Metadata),
+            SubtitleMetadata = subChoices.Where(c => c.Mode == SubChoice.Kind.Embedded).ToDictionary(c => c.TypeIndex, c => c.Metadata),
+            ExternalSubtitleMetadata = subChoices.FirstOrDefault(c => c.Mode == SubChoice.Kind.Custom)?.Metadata ?? new(),
             AudioStreamIndexes = audioIndexes,
             DefaultAudioTrack = defaultAudioTrack,
             DefaultSubtitleTrack = defaultSubtitleTrack,
@@ -753,13 +791,13 @@ public sealed class MainWindow : Window
         }
         else if (info.Audio.Count == 1)
         {
-            choices.Add(new AudioChoice { MapIndex = -1, Label = "Default — " + info.Audio[0].Describe() });
+            choices.Add(new AudioChoice { MapIndex = 0, Label = "Default — " + info.Audio[0].Describe(), Metadata = { Language = TrackMetadata.NormalizeLanguage(info.Audio[0].Language) } });
             _audioSelectable = false;
         }
         else
         {
             foreach (var a in info.Audio)
-                choices.Add(new AudioChoice { MapIndex = a.TypeIndex, Label = a.Describe(), Default = a.Default });
+                choices.Add(new AudioChoice { MapIndex = a.TypeIndex, Label = a.Describe(), Default = a.Default, Metadata = { Language = TrackMetadata.NormalizeLanguage(a.Language) } });
             _audioSelectable = true;
         }
 
@@ -787,6 +825,7 @@ public sealed class MainWindow : Window
                 TypeIndex = s.TypeIndex,
                 TextBased = s.IsTextBased,
                 Label = "Embedded: " + s.Describe(),
+                Metadata = { Language = TrackMetadata.NormalizeLanguage(s.Language) },
             });
         choices.Add(new SubChoice { Mode = SubChoice.Kind.Custom, Label = "Custom file…" });
 
@@ -908,7 +947,12 @@ public sealed class MainWindow : Window
 
     // ------------------------------------------------------------------ combo item models
 
-    private sealed class AudioChoice
+    private abstract class TrackChoice
+    {
+        public TrackMetadata Metadata { get; } = new();
+    }
+
+    private sealed class AudioChoice : TrackChoice
     {
         public int MapIndex;   // -1 => ffmpeg default; else 0-based audio index
         public bool Default;
@@ -916,7 +960,7 @@ public sealed class MainWindow : Window
         public override string ToString() => Label;
     }
 
-    private sealed class SubChoice
+    private sealed class SubChoice : TrackChoice
     {
         public enum Kind { None, Embedded, Custom }
         public Kind Mode;
